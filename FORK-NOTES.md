@@ -16,14 +16,16 @@
 
 | 通道 | 端点 | 实测 | 说明 |
 | --- | --- | --- | --- |
-| `bing` | `edge.microsoft.com/translate/translatetext` | 0.55–0.83s | 默认。国内直连、免 Key，保留 Markdown 列表与 URL |
-| `google` | `translate.googleapis.com/translate_a/single` | 30.8s | 备选。走代理才通，慢 |
+| `pi` + `glm-4.5-flash` | magpie 本地路由 | 4–12s | **默认**。术语与代码原样保留，Markdown 结构准确 |
+| `bing` | `edge.microsoft.com/translate/translatetext` | 0.4–0.8s | 快，但 `postJson()` 会被译成 `postJson（）`，thinking block → 思考模块 |
+| `google` | `translate.googleapis.com/translate_a/single` | 30.8s | 走代理才通，慢 |
 | `bilibili` | `index-translate.bilibili.com` | 1–4s | 免 Key，需 900 字切块 |
-| `pi` | 配置的 provider/model | 取决于模型 | 花模型额度 |
 
 机器翻译不认 Markdown，所以 `protectCode()` 先把 fenced code block 与行内代码换成 `〔C0〕` 占位符，译完由 `restoreCode()` 塞回；Bing 会把 `〔C0〕` 改写成 `[C0]`，还原正则兼容半角/全角括号。任何一块失败整段保留原文。
 
-其余保持上游原样。配置在 `~/.pi/agent/thinking-zh.json`，默认 `translator: "bing"`。
+`pi` 通道原本整段一次发，12000 字要等一两分钟；现改为 3000 字切块、并发 2，任一块失败整段保留原文。
+
+其余保持上游原样。配置在 `~/.pi/agent/thinking-zh.json`，默认 `translator: "pi"` + `magpie/open-bigmodel/glm-4.5-flash`。
 
 ## 更新上游
 

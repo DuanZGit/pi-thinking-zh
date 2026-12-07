@@ -102,6 +102,10 @@ const MT_CONCURRENCY = 3;
 const MT_MAX_CHARS = 12000;
 const MT_UA = "Mozilla/5.0";
 
+/** pi 模型通道：长思考必须切块，否则 12000 字一次要等一两分钟 */
+const PI_CHUNK_CHARS = 3000;
+const PI_CONCURRENCY = 2;
+
 const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 type ThinkingLevel = (typeof THINKING_LEVELS)[number];
 
@@ -685,21 +689,12 @@ export async function translateText(
   return translateWithPiModel(ctx, text, cfg);
 }
 
-async function translateWithPiModel(
+async function translateChunkPiModel(
   ctx: ExtensionContext,
   text: string,
   cfg: ThinkingZhConfig,
+  model: Parameters<ExtensionContext["modelRegistry"]["complete"]>[0],
 ): Promise<string | null> {
-  if (!cfg.model) {
-    logLine("fail pi: no model configured");
-    return null;
-  }
-  const model = ctx.modelRegistry.find(cfg.model.provider, cfg.model.modelId);
-  if (!model) {
-    logLine(`fail pi: model not found ${cfg.model.provider}/${cfg.model.modelId}`);
-    return null;
-  }
-
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), cfg.timeoutMs);
   const options: Record<string, unknown> = {
@@ -745,6 +740,50 @@ async function translateWithPiModel(
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function translateWithPiModel(
+  ctx: ExtensionContext,
+  text: string,
+  cfg: ThinkingZhConfig,
+): Promise<string | null> {
+  if (!cfg.model) {
+    logLine("fail pi: no model configured");
+    return null;
+  }
+  const model = ctx.modelRegistry.find(cfg.model.provider, cfg.model.modelId);
+  if (!model) {
+    logLine(`fail pi: model not found ${cfg.model.provider}/${cfg.model.modelId}`);
+    return null;
+  }
+  if (text.length <= PI_CHUNK_CHARS) {
+    const single = await translateChunkPiModel(ctx, text, cfg, model);
+    logLine(`pi: ${text.length} chars -> ${single ? `${single.length} chars` : "failed"}`);
+    return single;
+  }
+
+  const chunks = splitChunks(text, PI_CHUNK_CHARS);
+  const results: Array<string | null> = new Array(chunks.length).fill(null);
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < chunks.length) {
+      const index = cursor++;
+      results[index] = await translateChunkPiModel(ctx, chunks[index], cfg, model);
+      if (!results[index]) return; // 任何一块失败就整体保持原文
+    }
+  };
+
+  const startedAt = Date.now();
+  await Promise.all(
+    Array.from({ length: Math.min(PI_CONCURRENCY, chunks.length) }, () => worker()),
+  );
+  const elapsed = Date.now() - startedAt;
+  if (results.some((item) => !item)) {
+    logLine(`fail pi: ${text.length} chars, ${chunks.length} chunks, ${elapsed}ms`);
+    return null;
+  }
+  logLine(`ok pi: ${text.length} chars, ${chunks.length} chunks, ${elapsed}ms`);
+  return results.join("\n\n");
 }
 
 // ---------------------------------------------------------------- 类型（结构性，避免依赖内部类型导出）
