@@ -36,8 +36,9 @@ export interface BilibiliConfig {
   targetLang: string;
 }
 
-/** bilibili = Index-Translate 免费公网 API；pi = 用 pi 里配置的 provider 模型 */
-export type TranslatorKind = "bilibili" | "pi";
+/** bilibili = Index-Translate 免费公网 API；pi = 用 pi 里配置的 provider 模型；
+ *  bing/google = 免 Key 机器翻译（Bing 国内直连最快，Google 通常要走代理） */
+export type TranslatorKind = "bilibili" | "pi" | "bing" | "google";
 
 export interface ThinkingZhConfig {
   enabled: boolean;
@@ -58,7 +59,7 @@ export interface ThinkingZhConfig {
 const CONFIG_FILE = "thinking-zh.json";
 const CACHE_FILE = "thinking-zh-cache.jsonl";
 const LOG_FILE = "thinking-zh.log";
-const VERSION = "1.3.1";
+const VERSION = "1.4.0";
 const CACHE_MAX_LINES = 5000;
 const CACHE_KEEP_LINES = 2000;
 
@@ -69,7 +70,7 @@ const DEFAULT_MODEL: ThinkingZhModelRef = {
 
 const DEFAULTS: ThinkingZhConfig = {
   enabled: true,
-  translator: "bilibili",
+  translator: "bing",
   bilibili: {
     baseUrl: "https://index-translate.bilibili.com/v1",
     model: "Index-Translate-35B-A3B",
@@ -94,6 +95,12 @@ const BILIBILI_MODELS: Record<string, string> = {
   "35b": "Index-Translate-35B-A3B",
   "35b-a3b": "Index-Translate-35B-A3B",
 };
+
+/** 免 Key 机器翻译：单请求通常 1s 内，按 1800 字符切块并发，失败整块保留原文 */
+const MT_CHUNK_CHARS = 1800;
+const MT_CONCURRENCY = 3;
+const MT_MAX_CHARS = 12000;
+const MT_UA = "Mozilla/5.0";
 
 const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 type ThinkingLevel = (typeof THINKING_LEVELS)[number];
@@ -157,7 +164,10 @@ function coerceConfig(raw: Record<string, unknown>): ThinkingZhConfig {
       ? (raw.thinkingLevel as ThinkingLevel)
       : DEFAULTS.thinkingLevel;
 
-  const translator: TranslatorKind = raw.translator === "pi" ? "pi" : "bilibili";
+  const translator: TranslatorKind =
+    raw.translator === "pi" || raw.translator === "bing" || raw.translator === "google"
+      ? raw.translator
+      : "bilibili";
   const rawBili = (raw.bilibili && typeof raw.bilibili === "object" ? raw.bilibili : {}) as Record<
     string,
     unknown
@@ -409,9 +419,11 @@ function stripThinkTags(text: string): string {
  * 直连 POST。故意不用全局 fetch：billion-context 会拦截形似模型请求的 JSON body
  * 做前缀亲和与压缩改写，Index-Translate 收到改写后的 body 会返回 400 invalid_request。
  */
-async function postJson(
+async function postRaw(
   url: string,
   body: string,
+  contentType: string,
+  userAgent: string,
   signal: AbortSignal,
 ): Promise<{ status: number; text: string }> {
   const mod = url.startsWith("http://") ? await import("node:http") : await import("node:https");
@@ -421,8 +433,8 @@ async function postJson(
       {
         method: "POST",
         headers: {
-          "Content-Type": "application/json",
-          "User-Agent": BILIBILI_UA,
+          "Content-Type": contentType,
+          "User-Agent": userAgent,
           "Content-Length": Buffer.byteLength(body, "utf8"),
         },
       },
@@ -526,6 +538,136 @@ async function translateWithBilibili(text: string, cfg: ThinkingZhConfig): Promi
   return results.join("\n\n");
 }
 
+// ---------------------------------------------------------------- 免 Key 机器翻译（Bing / Google）
+
+/** 机器翻译不认 Markdown，先把代码类片段抠成占位符，译完再塞回去 */
+function protectCode(text: string): { masked: string; slots: string[] } {
+  const slots: string[] = [];
+  const keep = (fragment: string) => {
+    slots.push(fragment);
+    return `〔C${slots.length - 1}〕`;
+  };
+  let masked = text.replace(/```[\s\S]*?```/g, (m) => keep(m));
+  masked = masked.replace(/`[^`\n]+`/g, (m) => keep(m));
+  return { masked, slots };
+}
+
+/** Bing 会把 〔C0〕 改写成 [C0]，还原时兼容半角/全角括号 */
+function restoreCode(text: string, slots: string[]): string {
+  return text.replace(/[〔[（(]\s*C(\d+)\s*[〕\]）)]/gi, (whole, index: string) => {
+    const slot = slots[Number(index)];
+    return slot ?? whole;
+  });
+}
+
+/** 微软 Edge 翻译：免 Key、国内直连、单请求约 1s */
+async function translateChunkBing(
+  text: string,
+  signal: AbortSignal,
+): Promise<{ text: string | null; error?: string }> {
+  try {
+    const url = "https://edge.microsoft.com/translate/translatetext?to=zh-Hans&isEnterpriseClient=false";
+    const res = await postRaw(url, JSON.stringify([text]), "application/json", MT_UA, signal);
+    if (res.status < 200 || res.status >= 300) {
+      return {
+        text: null,
+        error: `HTTP ${res.status} ${res.text.replace(/\s+/g, " ").slice(0, 200)}`,
+      };
+    }
+    const data = JSON.parse(res.text) as Array<{ translations?: Array<{ text?: string }> }>;
+    const out = data?.[0]?.translations?.[0]?.text;
+    return typeof out === "string" && out.trim()
+      ? { text: out.trim() }
+      : { text: null, error: "no translation field" };
+  } catch (error) {
+    const name = error instanceof Error ? error.name : "unknown";
+    return { text: null, error: name === "AbortError" ? "timeout" : `request error: ${name}` };
+  }
+}
+
+/** 谷歌 translate_a 免费端点：免 Key，但国内通常要走代理，故只作备选 */
+async function translateChunkGoogle(
+  text: string,
+  signal: AbortSignal,
+): Promise<{ text: string | null; error?: string }> {
+  try {
+    const body = new URLSearchParams({
+      client: "gtx",
+      sl: "auto",
+      tl: "zh-CN",
+      dt: "t",
+      q: text,
+    }).toString();
+    const res = await postRaw(
+      "https://translate.googleapis.com/translate_a/single",
+      body,
+      "application/x-www-form-urlencoded",
+      MT_UA,
+      signal,
+    );
+    if (res.status < 200 || res.status >= 300) {
+      return {
+        text: null,
+        error: `HTTP ${res.status} ${res.text.replace(/\s+/g, " ").slice(0, 200)}`,
+      };
+    }
+    const data = JSON.parse(res.text) as unknown;
+    const segments = Array.isArray(data) && Array.isArray((data as unknown[])[0])
+      ? ((data as unknown[])[0] as unknown[])
+      : [];
+    const out = segments
+      .map((seg) => (Array.isArray(seg) && typeof seg[0] === "string" ? seg[0] : ""))
+      .join("")
+      .trim();
+    return out ? { text: out } : { text: null, error: "no translation segments" };
+  } catch (error) {
+    const name = error instanceof Error ? error.name : "unknown";
+    return { text: null, error: name === "AbortError" ? "timeout" : `request error: ${name}` };
+  }
+}
+
+async function translateWithMt(text: string, cfg: ThinkingZhConfig): Promise<string | null> {
+  const kind = cfg.translator === "google" ? "google" : "bing";
+  if (text.length > MT_MAX_CHARS) {
+    logLine(`skip ${kind}: ${text.length} chars > ${MT_MAX_CHARS}`);
+    return null;
+  }
+  const { masked, slots } = protectCode(text);
+  const chunks = splitChunks(masked, MT_CHUNK_CHARS);
+  const results: Array<string | null> = new Array(chunks.length).fill(null);
+  let cursor = 0;
+  let failure = "";
+
+  const worker = async () => {
+    while (cursor < chunks.length) {
+      const index = cursor++;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), cfg.timeoutMs);
+      try {
+        const result =
+          kind === "google"
+            ? await translateChunkGoogle(chunks[index], controller.signal)
+            : await translateChunkBing(chunks[index], controller.signal);
+        results[index] = result.text;
+        if (!result.text) failure = `chunk ${index} (${chunks[index].length} chars): ${result.error}`;
+      } finally {
+        clearTimeout(timer);
+      }
+      if (!results[index]) return;
+    }
+  };
+
+  const startedAt = Date.now();
+  await Promise.all(Array.from({ length: Math.min(MT_CONCURRENCY, chunks.length) }, () => worker()));
+  const elapsed = Date.now() - startedAt;
+  if (results.some((item) => !item)) {
+    logLine(`fail ${kind}: ${text.length} chars, ${chunks.length} chunks, ${elapsed}ms, ${failure}`);
+    return null;
+  }
+  logLine(`ok ${kind}: ${text.length} chars, ${chunks.length} chunks, ${elapsed}ms`);
+  return restoreCode(results.join("\n\n"), slots);
+}
+
 /**
  * 用配置的翻译器翻译一段思考文本。失败返回 null（调用方保持原文）。
  */
@@ -536,6 +678,9 @@ export async function translateText(
 ): Promise<string | null> {
   if (cfg.translator === "bilibili") {
     return translateWithBilibili(text, cfg);
+  }
+  if (cfg.translator === "bing" || cfg.translator === "google") {
+    return translateWithMt(text, cfg);
   }
   return translateWithPiModel(ctx, text, cfg);
 }
@@ -635,7 +780,9 @@ function formatStatus(cfg: ThinkingZhConfig): string {
   const translatorText =
     cfg.translator === "bilibili"
       ? `bilibili（${cfg.bilibili.model} → ${cfg.bilibili.targetLang}，${cfg.bilibili.baseUrl}）`
-      : `pi 模型（${modelText}，思考 ${cfg.thinkingLevel}）`;
+      : cfg.translator === "pi"
+        ? `pi 模型（${modelText}，思考 ${cfg.thinkingLevel}）`
+        : `免 Key 机器翻译（${cfg.translator === "google" ? "Google translate_a" : "微软 Edge 翻译"} → 简体中文）`;
   return [
     "thinking-zh 状态",
     `自动翻译: ${cfg.enabled ? "开启" : "关闭"}`,
@@ -682,7 +829,13 @@ export function thinkingZhExtension(pi: ExtensionAPI) {
   pi.on("session_start", async (_event, ctx) => {
     const cfg = loadConfig();
     logLine(
-      `session_start v${VERSION} translator=${cfg.translator} model=${cfg.translator === "bilibili" ? cfg.bilibili.model : `${cfg.model?.provider}/${cfg.model?.modelId}`} enabled=${cfg.enabled}`,
+      `session_start v${VERSION} translator=${cfg.translator} model=${
+        cfg.translator === "bilibili"
+          ? cfg.bilibili.model
+          : cfg.translator === "pi"
+            ? `${cfg.model?.provider}/${cfg.model?.modelId}`
+            : cfg.translator
+      } enabled=${cfg.enabled}`,
     );
     updateStatusBar(ctx, cfg);
   });
@@ -761,7 +914,7 @@ export function thinkingZhExtension(pi: ExtensionAPI) {
 
   pi.registerCommand("thinking-zh", {
     description:
-      "思考链中文翻译（/thinking-zh [status|on|off|bilibili <2b|9b|35b>|translator bilibili|pi|model <provider/id> [等级]|thinking <等级>|prompt <文本>|test|models|restore on|off|clear-cache]）",
+      "思考链中文翻译（/thinking-zh [status|on|off|bilibili <2b|9b|35b>|translator bing|google|bilibili|pi|model <provider/id> [等级]|thinking <等级>|prompt <文本>|test|models|restore on|off|clear-cache]）",
     getArgumentCompletions: (prefix) => {
       const candidates = [
         "status",
@@ -770,6 +923,8 @@ export function thinkingZhExtension(pi: ExtensionAPI) {
         "bilibili 2b",
         "bilibili 9b",
         "bilibili 35b",
+        "translator bing",
+        "translator google",
         "translator bilibili",
         "translator pi",
         "model ",
@@ -866,9 +1021,11 @@ export function thinkingZhExtension(pi: ExtensionAPI) {
         const target =
           cfg.translator === "bilibili"
             ? `bilibili/${cfg.bilibili.model}`
-            : cfg.model
-              ? `${cfg.model.provider}/${cfg.model.modelId}`
-              : "未设置模型";
+            : cfg.translator === "pi"
+              ? cfg.model
+                ? `${cfg.model.provider}/${cfg.model.modelId}`
+                : "未设置模型"
+              : `${cfg.translator} 免 Key 翻译`;
         ctx.ui.notify(
           out
             ? `试译成功（${elapsed}ms，${target}）\n原文: ${sample}\n译文: ${out}`
@@ -897,13 +1054,19 @@ export function thinkingZhExtension(pi: ExtensionAPI) {
         return;
       }
 
-      if (trimmed === "translator bilibili" || trimmed === "translator pi") {
-        const kind = trimmed.endsWith("pi") ? "pi" : "bilibili";
+      if (trimmed.startsWith("translator ")) {
+        const kind = trimmed.slice(11).trim() as TranslatorKind;
+        if (!["bilibili", "pi", "bing", "google"].includes(kind)) {
+          ctx.ui.notify("用法：/thinking-zh translator bing | google | bilibili | pi", "warning");
+          return;
+        }
         const updated = saveConfig({ ...cfg, translator: kind });
         ctx.ui.notify(
           kind === "bilibili"
             ? `翻译器已切到 bilibili Index-Translate（${updated.bilibili.model}）`
-            : `翻译器已切到 pi 模型${updated.model ? `（${updated.model.provider}/${updated.model.modelId}）` : "（未设置模型，需 /thinking-zh model …）"}`,
+            : kind === "pi"
+              ? `翻译器已切到 pi 模型${updated.model ? `（${updated.model.provider}/${updated.model.modelId}）` : "（未设置模型，需 /thinking-zh model …）"}`
+              : `翻译器已切到免 Key 机器翻译（${kind === "google" ? "Google" : "微软 Bing"}）`,
           "info",
         );
         return;
@@ -935,7 +1098,7 @@ export function thinkingZhExtension(pi: ExtensionAPI) {
       }
 
       ctx.ui.notify(
-        "用法：/thinking-zh [status | on | off | bilibili <2b|9b|35b> | translator bilibili|pi | model <provider/id> [思考等级] | thinking <等级> | prompt <内容> | test | models | restore on|off | clear-cache]",
+        "用法：/thinking-zh [status | on | off | bilibili <2b|9b|35b> | translator bing|google|bilibili|pi | model <provider/id> [思考等级] | thinking <等级> | prompt <内容> | test | models | restore on|off | clear-cache]",
         "info",
       );
     },
