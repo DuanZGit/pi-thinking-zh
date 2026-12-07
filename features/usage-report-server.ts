@@ -1,9 +1,9 @@
 // /usage-report 独立后台服务（由扩展用 detached 子进程拉起，不依附单个 pi 会话生命周期）
-// 端口默认 30142；若已被占用则直接退出（说明已有实例在跑）。空闲 10 分钟无请求自动退出。
+// 端口默认 30199（原 30142 与 pi-web 冲突，DuanZ fork 改）；若已被占用则直接退出。空闲 10 分钟无请求自动退出。
 import { createServer } from "node:http";
 import { buildUsageReport, renderUsageReportHtml } from "./usage-report.ts";
 
-const PORT = Number(process.env.PI_USAGE_REPORT_PORT || 30142);
+const PORT = Number(process.env.PI_USAGE_REPORT_PORT || 30199);
 const IDLE_MS = 10 * 60 * 1000;
 
 let idleTimer: ReturnType<typeof setTimeout> | null = null;

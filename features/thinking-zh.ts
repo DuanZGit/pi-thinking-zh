@@ -405,6 +405,49 @@ function stripThinkTags(text: string): string {
   return out.replace(/^\s*<think>\s*/i, "").trim();
 }
 
+/**
+ * 直连 POST。故意不用全局 fetch：billion-context 会拦截形似模型请求的 JSON body
+ * 做前缀亲和与压缩改写，Index-Translate 收到改写后的 body 会返回 400 invalid_request。
+ */
+async function postJson(
+  url: string,
+  body: string,
+  signal: AbortSignal,
+): Promise<{ status: number; text: string }> {
+  const mod = url.startsWith("http://") ? await import("node:http") : await import("node:https");
+  return await new Promise((resolve, reject) => {
+    const req = mod.request(
+      url,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "User-Agent": BILIBILI_UA,
+          "Content-Length": Buffer.byteLength(body, "utf8"),
+        },
+      },
+      (r) => {
+        const chunks: Buffer[] = [];
+        r.on("data", (c) => chunks.push(Buffer.from(c)));
+        r.on("end", () =>
+          resolve({ status: r.statusCode ?? 0, text: Buffer.concat(chunks).toString("utf8") }),
+        );
+      },
+    );
+    const onAbort = () => {
+      req.destroy(Object.assign(new Error("aborted"), { name: "AbortError" }));
+    };
+    if (signal.aborted) {
+      onAbort();
+      return;
+    }
+    signal.addEventListener("abort", onAbort, { once: true });
+    req.on("close", () => signal.removeEventListener("abort", onAbort));
+    req.on("error", (e) => reject(e));
+    req.end(body);
+  });
+}
+
 /** 调用 Index-Translate 免费公网 API（兼容 OpenAI，无需 API Key） */
 async function translateChunkBilibili(
   text: string,
@@ -412,21 +455,22 @@ async function translateChunkBilibili(
   signal: AbortSignal,
 ): Promise<{ text: string | null; error?: string }> {
   try {
-    const res = await fetch(`${cfg.bilibili.baseUrl}/chat/completions`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "User-Agent": BILIBILI_UA },
-      body: JSON.stringify({
-        model: cfg.bilibili.model,
-        messages: [{ role: "user", content: buildBilibiliPrompt(text, cfg) }],
-        temperature: 0,
-        max_tokens: 4096,
-        stream: false,
-        chat_template_kwargs: { enable_thinking: false },
-      }),
-      signal,
+    const payload = JSON.stringify({
+      model: cfg.bilibili.model,
+      messages: [{ role: "user", content: buildBilibiliPrompt(text, cfg) }],
+      temperature: 0,
+      max_tokens: 4096,
+      stream: false,
+      chat_template_kwargs: { enable_thinking: false },
     });
-    if (!res.ok) return { text: null, error: `HTTP ${res.status}` };
-    const data = (await res.json()) as {
+    const res = await postJson(`${cfg.bilibili.baseUrl}/chat/completions`, payload, signal);
+    if (res.status < 200 || res.status >= 300) {
+      return {
+        text: null,
+        error: `HTTP ${res.status} ${res.text.replace(/\s+/g, " ").slice(0, 300)}`,
+      };
+    }
+    const data = JSON.parse(res.text) as {
       choices?: Array<{ message?: { content?: string } }>;
     };
     const content = data.choices?.[0]?.message?.content;
