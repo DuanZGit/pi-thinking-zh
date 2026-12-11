@@ -6,7 +6,8 @@
  */
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -16,6 +17,7 @@ import {
   collectTree,
   DEFAULT_CONFIG,
   formatDuration,
+  isRegularLogPath,
   isRunnableState,
   isSameLiveProcess,
   parseCwds,
@@ -25,10 +27,16 @@ import {
   parsePidLine,
   parsePs,
   parseProcStates,
+  parseSsListeningPorts,
   parseStdioLogs,
   pickAdoptable,
   PID_MARKER,
   planBackgroundLaunch,
+  readLinuxProcStates,
+  readProcessCwds,
+  readProcStates,
+  readStdioLogs,
+  resetSharedScanCacheForTests,
   shortLabel,
   stripAnsi,
   tailLines,
@@ -36,8 +44,9 @@ import {
 } from "../features/bg-jobs.ts";
 
 function run(command: string): Promise<string> {
+  const shell = existsSync("/bin/zsh") ? "/bin/zsh" : "/bin/bash";
   return new Promise((resolve, reject) => {
-    execFile("/bin/zsh", ["-c", command], (error, stdout) => {
+    execFile(shell, ["-c", command], (error, stdout) => {
       if (error) reject(error);
       else resolve(stdout);
     });
@@ -160,7 +169,8 @@ test("BgJobsBoard：受管任务从启动到结束（真实进程）", async () 
     assert.equal(board.running().length, 0);
   } finally {
     board.stop();
-    await rm(stateDir, { recursive: true, force: true });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    await rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -270,7 +280,8 @@ test("BgJobsBoard：已退出任务会换 tab 并带退出码", async () => {
     assert.match(current?.widgetKey ?? "", /^✗ /);
   } finally {
     board.stop();
-    await rm(stateDir, { recursive: true, force: true });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    await rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -364,7 +375,8 @@ test("dedupeAdopted：父子进程只保留最外层", async () => {
     assert.equal(board.all()[0].id, parent.id);
   } finally {
     board.stop();
-    await rm(stateDir, { recursive: true, force: true });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    await rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 
@@ -470,5 +482,123 @@ test("BgJobsBoard：停止与 pid 复用的任务在 refresh 时立即清理", a
     }
   } finally {
     void widgets;
+  }
+});
+
+test("parseSsListeningPorts：解析 ss -tlnpH IPv4/IPv6 与多进程端口", () => {
+  const sample = [
+    'LISTEN 0 511 127.0.0.1:30142 0.0.0.0:* users:(("next-server (v1",pid=2782779,fd=22))',
+    'LISTEN 0 511 [::]:5173 [::]:* users:(("vite",pid=4100,fd=18),("vite",pid=4101,fd=19))',
+    'LISTEN 0 128 *:8080 *:* users:(("caddy",pid=4100,fd=7))',
+    'LISTEN 0 128 127.0.0.1:9000 0.0.0.0:*',
+  ].join("\n");
+  const parsed = parseSsListeningPorts(sample);
+  assert.deepEqual(parsed.get(2782779), [30142]);
+  assert.deepEqual(parsed.get(4100), [5173, 8080]);
+  assert.deepEqual(parsed.get(4101), [5173]);
+  assert.equal(parsed.size, 3);
+});
+
+test("Linux /proc 直读：readProcessCwds / readStdioLogs / readLinuxProcStates", async () => {
+  const procRoot = await mkdtemp(path.join(tmpdir(), "bgjobs-proc-"));
+  const workDir = await mkdtemp(path.join(tmpdir(), "bgjobs-cwd-"));
+  try {
+    const pid = 424242;
+    const pidDir = path.join(procRoot, String(pid));
+    const fdDir = path.join(pidDir, "fd");
+    await mkdir(fdDir, { recursive: true });
+    await writeFile(path.join(procRoot, "uptime"), "1000.50 200.00\n", "utf8");
+    // comm 含括号与空格，测试 lastIndexOf(')') 解析；starttime(field #22 => idx 19)=90050 ticks (900.50s => elapsed 100s)
+    const rest = new Array(20).fill("0");
+    rest[0] = "S";
+    rest[19] = "90050";
+    await writeFile(path.join(pidDir, "stat"), `${pid} (next-server (v1) ${rest.join(" ")}\n`, "utf8");
+    await symlink(workDir, path.join(pidDir, "cwd"));
+    await symlink("/dev/null", path.join(fdDir, "1"));
+    await symlink("/var/log/dev-app.log", path.join(fdDir, "2"));
+
+    const cwds = await readProcessCwds([pid], "linux", procRoot);
+    assert.equal(cwds.get(pid), workDir);
+
+    const logs = await readStdioLogs([pid], "linux", procRoot);
+    assert.deepEqual(logs.get(pid), ["/var/log/dev-app.log"]);
+    assert.equal(isRegularLogPath("/dev/null"), false);
+    assert.equal(isRegularLogPath("/tmp/x.log (deleted)"), false);
+
+    const states = await readLinuxProcStates([pid, 999999], procRoot);
+    assert.equal(states.get(pid)?.stat, "S");
+    assert.equal(states.get(pid)?.elapsedMs, 100_000);
+    assert.equal(states.has(999999), false);
+
+    const viaProcStates = await readProcStates([pid], "linux", procRoot);
+    assert.equal(viaProcStates.get(pid)?.elapsedMs, 100_000);
+  } finally {
+    await rm(procRoot, { recursive: true, force: true });
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
+test("多看板共享扫描缓存、无匹配 cwd 短路与 probedLogAt 60 秒冷却", async () => {
+  const dirA = await mkdtemp(path.join(tmpdir(), "bgjobs-a-"));
+  const dirB = await mkdtemp(path.join(tmpdir(), "bgjobs-b-"));
+  const stateDir = await mkdtemp(path.join(tmpdir(), "bgjobs-shared-state-"));
+  const commandsRun: string[] = [];
+  let stdioCalls = 0;
+
+  resetSharedScanCacheForTests({
+    runCommand: async (cmd, args) => {
+      commandsRun.push(`${cmd} ${args.join(" ")}`);
+      if (cmd === "ps") {
+        // 含一个 vite dev server，但其 cwd 不在 dirA/dirB 内 -> 应短路掉 ss/lsof 端口扫描
+        return { ok: true, stdout: " 55501     1 S    01:00 vite --port 5173\n" };
+      }
+      return { ok: true, stdout: "" };
+    },
+    readProcessCwds: async () => new Map([[55501, "/tmp/unrelated-project"]]),
+    readStdioLogs: async () => {
+      stdioCalls += 1;
+      return new Map();
+    },
+    readProcStates: async (pids) => {
+      const m = new Map<number, { stat: string; elapsedMs: number }>();
+      for (const pid of pids) m.set(pid, { stat: "S", elapsedMs: 60_000 });
+      return m;
+    },
+  });
+
+  const noopUi: BgJobsUi = { setStatus() {}, setWidget() {}, notify() {} };
+  const cfg = { ...DEFAULT_CONFIG, tickMs: 60_000, scanMs: 15_000, adoptScan: true };
+  const boardA = new BgJobsBoard(cfg, noopUi, dirA, "sess-a", stateDir);
+  const boardB = new BgJobsBoard(cfg, noopUi, dirB, "sess-b", stateDir);
+
+  try {
+    await Promise.all([boardA.start(), boardB.start()]);
+    const psCalls = commandsRun.filter((c) => c.startsWith("ps "));
+    const portCalls = commandsRun.filter((c) => c.startsWith("ss ") || c.startsWith("lsof "));
+    assert.equal(psCalls.length, 1, "两个并发看板应共享同一次 ps 扫描结果");
+    assert.equal(portCalls.length, 0, "无 cwd 匹配时应在 ss/lsof 前短路");
+
+    // 登记一个无 logPath 的运行中收养任务，连续 3 次 refresh 只应探测 1 次 stdio 日志
+    boardA.register({
+      id: "a1",
+      pid: process.pid,
+      label: "vite",
+      command: "vite",
+      cwd: dirA,
+      startedAt: Date.now() - 60_000,
+      source: "adopted",
+    });
+    await boardA.refresh();
+    await boardA.refresh();
+    await boardA.refresh();
+    assert.equal(stdioCalls, 1, "probedLogAt 应在 60s 内阻断重复日志探测");
+  } finally {
+    boardA.stop();
+    boardB.stop();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    resetSharedScanCacheForTests();
+    await rm(dirA, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    await rm(dirB, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    await rm(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });

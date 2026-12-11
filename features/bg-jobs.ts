@@ -62,7 +62,7 @@ export interface BgJobsConfig {
 export const DEFAULT_CONFIG: BgJobsConfig = {
   enabled: true,
   tickMs: 1500,
-  scanMs: 6000,
+  scanMs: 15000,
   tailLines: 18,
   adoptScan: true,
 };
@@ -218,6 +218,43 @@ export function parseCwds(text: string): Map<number, string> {
   return result;
 }
 
+/** 判断打开的文件路径是否为可读取的普通日志文件路径（排除终端、管道、设备等） */
+export function isRegularLogPath(name: string): boolean {
+  return Boolean(
+    name &&
+      name.startsWith("/") &&
+      name !== "/dev/null" &&
+      !name.startsWith("/dev/") &&
+      !name.startsWith("/System/") &&
+      !name.includes(" (deleted)"),
+  );
+}
+
+/** 解析 `ss -tlnpH` 输出，返回 pid → 监听端口 */
+export function parseSsListeningPorts(text: string): Map<number, number[]> {
+  const result = new Map<number, number[]>();
+  for (const line of text.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const tokens = trimmed.split(/\s+/);
+    // ss -tlnpH 列序: State Recv-Q Send-Q Local_Address:Port Peer_Address:Port [users:(...)]
+    const localAddr = tokens[3];
+    if (!localAddr) continue;
+    const portMatch = localAddr.match(/:(\d+)$/);
+    if (!portMatch) continue;
+    const port = Number(portMatch[1]);
+    if (!Number.isFinite(port) || port <= 0) continue;
+    for (const match of trimmed.matchAll(/pid=(\d+)/g)) {
+      const pid = Number(match[1]);
+      if (!Number.isFinite(pid) || pid <= 0) continue;
+      const list = result.get(pid) ?? [];
+      if (!list.includes(port)) list.push(port);
+      result.set(pid, list);
+    }
+  }
+  return result;
+}
+
 /**
  * 解析 `lsof -a -p <pid> -d 1,2 -Ffn`：返回 pid → stdout/stderr 指向的普通文件路径。
  *
@@ -236,15 +273,7 @@ export function parseStdioLogs(text: string): Map<number, string[]> {
     }
     if (line.startsWith("n") && currentPid !== null) {
       const name = line.slice(1);
-      if (
-        !name.startsWith("/") ||
-        name === "/dev/null" ||
-        name.startsWith("/dev/") ||
-        name.startsWith("/System/") ||
-        name.includes(" (deleted)")
-      ) {
-        continue;
-      }
+      if (!isRegularLogPath(name)) continue;
       const list = result.get(currentPid) ?? [];
       if (!list.includes(name)) list.push(name);
       result.set(currentPid, list);
@@ -486,12 +515,259 @@ export function tailLines(text: string, count: number): string[] {
 // 运行期工具
 // ---------------------------------------------------------------------------
 
-function run(cmd: string, args: string[], timeout = 4000): Promise<string> {
+interface CommandRunResult {
+  ok: boolean;
+  stdout: string;
+  code?: string;
+}
+
+type CommandRunner = (cmd: string, args: string[], timeout?: number) => Promise<CommandRunResult>;
+
+function defaultRunChecked(cmd: string, args: string[], timeout = 4000): Promise<CommandRunResult> {
   return new Promise((resolve) => {
     execFile(cmd, args, { timeout, maxBuffer: 8 << 20, encoding: "utf8" }, (error, stdout) => {
-      resolve(stdout ?? (error ? "" : ""));
+      resolve({
+        ok: !error,
+        stdout: stdout ?? "",
+        code: (error as NodeJS.ErrnoException | null)?.code,
+      });
     });
   });
+}
+
+let customRunChecked: CommandRunner | null = null;
+
+async function runChecked(cmd: string, args: string[], timeout = 4000): Promise<CommandRunResult> {
+  if (customRunChecked) return customRunChecked(cmd, args, timeout);
+  return defaultRunChecked(cmd, args, timeout);
+}
+
+async function run(cmd: string, args: string[], timeout = 4000): Promise<string> {
+  const res = await runChecked(cmd, args, timeout);
+  return res.stdout;
+}
+
+const SCAN_CACHE_SYMBOL = Symbol.for("duanz:pi-thinking-zh:bg-jobs-scan-cache");
+const SHARED_PS_TTL_MS = 10_000;
+const SHARED_PORTS_TTL_MS = 15_000;
+const LOG_PROBE_COOLDOWN_MS = 60_000;
+const LINUX_CLK_TCK = 100;
+
+interface SharedScanCache {
+  psAt: number;
+  psRows: ProcessRow[];
+  psInFlight: Promise<ProcessRow[]> | null;
+  portsAt: number;
+  ports: Map<number, number[]>;
+  portsInFlight: Promise<Map<number, number[]>> | null;
+}
+
+function getSharedScanCache(): SharedScanCache {
+  const g = globalThis as Record<symbol, SharedScanCache | undefined>;
+  if (!g[SCAN_CACHE_SYMBOL]) {
+    g[SCAN_CACHE_SYMBOL] = {
+      psAt: 0,
+      psRows: [],
+      psInFlight: null,
+      portsAt: 0,
+      ports: new Map<number, number[]>(),
+      portsInFlight: null,
+    };
+  }
+  return g[SCAN_CACHE_SYMBOL];
+}
+
+export interface BgJobsTestHooks {
+  runCommand?: CommandRunner;
+  readStdioLogs?: (pids: number[]) => Promise<Map<number, string[]>>;
+  readProcessCwds?: (pids: number[]) => Promise<Map<number, string>>;
+  readProcStates?: (pids: number[]) => Promise<Map<number, { stat: string; elapsedMs: number }>>;
+}
+
+let testHooks: BgJobsTestHooks = {};
+
+/** 清空进程级共享扫描缓存并重置单测钩子（仅供测试使用） */
+export function resetSharedScanCacheForTests(hooks?: BgJobsTestHooks): void {
+  const cache = getSharedScanCache();
+  cache.psAt = 0;
+  cache.psRows = [];
+  cache.psInFlight = null;
+  cache.portsAt = 0;
+  cache.ports = new Map<number, number[]>();
+  cache.portsInFlight = null;
+  customRunChecked = hooks?.runCommand ?? null;
+  testHooks = hooks ?? {};
+}
+
+async function getSharedPsRows(maxAgeMs: number): Promise<ProcessRow[]> {
+  const cache = getSharedScanCache();
+  const now = Date.now();
+  if (cache.psAt > 0 && now - cache.psAt < maxAgeMs) {
+    return cache.psRows;
+  }
+  if (cache.psInFlight) return cache.psInFlight;
+  const promise = (async () => {
+    const rows = parsePs(await run("ps", ["-Ao", "pid=,ppid=,stat=,etime=,command="]));
+    cache.psRows = rows;
+    cache.psAt = Date.now();
+    return rows;
+  })();
+  cache.psInFlight = promise;
+  try {
+    return await promise;
+  } finally {
+    if (cache.psInFlight === promise) cache.psInFlight = null;
+  }
+}
+
+async function getSharedListeningPorts(
+  maxAgeMs: number,
+  platform = process.platform,
+): Promise<Map<number, number[]>> {
+  const cache = getSharedScanCache();
+  const now = Date.now();
+  if (cache.portsAt > 0 && now - cache.portsAt < maxAgeMs) {
+    return cache.ports;
+  }
+  if (cache.portsInFlight) return cache.portsInFlight;
+  const promise = (async () => {
+    let ports: Map<number, number[]> | null = null;
+    if (platform === "linux") {
+      const ssRes = await runChecked("ss", ["-tlnpH"]);
+      if (ssRes.ok || ssRes.code !== "ENOENT") {
+        ports = parseSsListeningPorts(ssRes.stdout);
+      }
+    }
+    if (!ports) {
+      ports = parseListeningPorts(await run("lsof", ["-nP", "-iTCP", "-sTCP:LISTEN", "-Fpn"]));
+    }
+    cache.ports = ports;
+    cache.portsAt = Date.now();
+    return ports;
+  })();
+  cache.portsInFlight = promise;
+  try {
+    return await promise;
+  } finally {
+    if (cache.portsInFlight === promise) cache.portsInFlight = null;
+  }
+}
+
+/** 读取进程当前工作目录：Linux 直接 readlink `/proc/<pid>/cwd`，零子进程；其他平台回退 lsof */
+export async function readProcessCwds(
+  pids: number[],
+  platform = process.platform,
+  procRoot = "/proc",
+): Promise<Map<number, string>> {
+  if (pids.length === 0) return new Map();
+  if (testHooks.readProcessCwds && procRoot === "/proc") {
+    return testHooks.readProcessCwds(pids);
+  }
+  if (platform === "linux") {
+    const result = new Map<number, string>();
+    await Promise.all(
+      pids.map(async (pid) => {
+        try {
+          const target = await fs.readlink(path.join(procRoot, String(pid), "cwd"));
+          if (target) result.set(pid, target);
+        } catch {
+          // 进程已退出或跨用户无权限
+        }
+      }),
+    );
+    return result;
+  }
+  return parseCwds(await run("lsof", ["-a", "-d", "cwd", "-p", pids.join(","), "-Fpn"]));
+}
+
+/** 读取进程 stdout/stderr 日志文件：Linux 直读 `/proc/<pid>/fd/1,2`，其他平台回退 lsof */
+export async function readStdioLogs(
+  pids: number[],
+  platform = process.platform,
+  procRoot = "/proc",
+): Promise<Map<number, string[]>> {
+  if (pids.length === 0) return new Map();
+  if (testHooks.readStdioLogs && procRoot === "/proc") {
+    return testHooks.readStdioLogs(pids);
+  }
+  if (platform === "linux") {
+    const result = new Map<number, string[]>();
+    await Promise.all(
+      pids.map(async (pid) => {
+        const list: string[] = [];
+        for (const fd of ["1", "2"]) {
+          try {
+            const target = await fs.readlink(path.join(procRoot, String(pid), "fd", fd));
+            if (isRegularLogPath(target) && !list.includes(target)) {
+              list.push(target);
+            }
+          } catch {
+            // 忽略无权限或非符号链接描述符
+          }
+        }
+        if (list.length > 0) result.set(pid, list);
+      }),
+    );
+    return result;
+  }
+  return parseStdioLogs(await run("lsof", ["-a", "-p", pids.join(","), "-d", "1,2", "-Ffn"]));
+}
+
+async function readProcUptimeSec(procRoot = "/proc"): Promise<number | null> {
+  try {
+    const raw = await fs.readFile(path.join(procRoot, "uptime"), "utf8");
+    const first = Number.parseFloat(raw.trim().split(/\s+/)[0] ?? "");
+    return Number.isFinite(first) && first >= 0 ? first : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Linux 直读 `/proc/uptime` + `/proc/<pid>/stat` 计算进程状态与已运行毫秒 */
+export async function readLinuxProcStates(
+  pids: number[],
+  procRoot = "/proc",
+): Promise<Map<number, { stat: string; elapsedMs: number }>> {
+  const result = new Map<number, { stat: string; elapsedMs: number }>();
+  if (pids.length === 0) return result;
+  const uptimeSec = await readProcUptimeSec(procRoot);
+  if (uptimeSec === null) return result;
+
+  await Promise.all(
+    pids.map(async (pid) => {
+      try {
+        const raw = await fs.readFile(path.join(procRoot, String(pid), "stat"), "utf8");
+        const rp = raw.lastIndexOf(")");
+        if (rp < 0) return;
+        const fields = raw.slice(rp + 2).trim().split(/\s+/);
+        // fields[0]=state(#3), fields[19]=starttime(#22, 100Hz ticks since boot)
+        const stat = fields[0];
+        const startTicks = Number(fields[19]);
+        if (!stat || !Number.isFinite(startTicks)) return;
+        const elapsedMs = Math.max(0, Math.round((uptimeSec - startTicks / LINUX_CLK_TCK) * 1000));
+        result.set(pid, { stat, elapsedMs });
+      } catch {
+        // 进程已退出则不入表，由 isSameLiveProcess 判定退出
+      }
+    }),
+  );
+  return result;
+}
+
+/** 批量读取进程运行状态与运行时长：Linux 走 `/proc`，不可读或非 Linux 时回退 `ps` */
+export async function readProcStates(
+  pids: number[],
+  platform = process.platform,
+  procRoot = "/proc",
+): Promise<Map<number, { stat: string; elapsedMs: number }>> {
+  if (pids.length === 0) return new Map();
+  if (testHooks.readProcStates && procRoot === "/proc") {
+    return testHooks.readProcStates(pids);
+  }
+  if (platform === "linux" && (await readProcUptimeSec(procRoot)) !== null) {
+    return readLinuxProcStates(pids, procRoot);
+  }
+  return parseProcStates(await run("ps", ["-o", "pid=,stat=,etime=", "-p", pids.join(",")]));
 }
 
 async function realpathSafe(target: string): Promise<string> {
@@ -561,6 +837,9 @@ export class BgJobsBoard {
   private lastScanAt = 0;
   private lastStatus: string | undefined;
   private disposed = false;
+  private refreshInFlight: Promise<void> | null = null;
+  private refreshQueued = false;
+  private probedLogAt = new Map<number, number>();
   private readonly config: BgJobsConfig;
   private readonly ui: BgJobsUi;
   private readonly cwd: string;
@@ -597,7 +876,7 @@ export class BgJobsBoard {
     this.realCwd = await realpathSafe(this.cwd);
     await this.restore();
     this.timer = setInterval(() => {
-      void this.refresh().catch(() => undefined);
+      if (!this.refreshInFlight) void this.refresh().catch(() => undefined);
     }, this.config.tickMs);
     this.timer.unref?.();
     await this.refresh();
@@ -605,6 +884,7 @@ export class BgJobsBoard {
 
   stop(): void {
     this.disposed = true;
+    this.refreshQueued = false;
     void fs.rmdir(this.logDir).catch(() => undefined);
     if (this.timer) clearInterval(this.timer);
     this.timer = undefined;
@@ -722,6 +1002,7 @@ export class BgJobsBoard {
   }
 
   private drop(job: BgJob): void {
+    this.probedLogAt.delete(job.pid);
     if (job.widgetKey) {
       this.ui.setWidget(job.widgetKey, undefined);
       this.published.delete(job.widgetKey);
@@ -741,8 +1022,7 @@ export class BgJobsBoard {
     const result = new Map<number, string>();
     const alive = pids.filter((pid) => isAlive(pid));
     if (alive.length === 0) return result;
-    const text = await run("lsof", ["-a", "-p", alive.join(","), "-d", "1,2", "-Ffn"]);
-    for (const [pid, paths] of parseStdioLogs(text)) {
+    for (const [pid, paths] of await readStdioLogs(alive)) {
       if (paths.length > 0) result.set(pid, paths[0]);
     }
     return result;
@@ -750,28 +1030,44 @@ export class BgJobsBoard {
 
   // ---- 刷新循环 ---------------------------------------------------------
 
-  async refresh(): Promise<void> {
+  refresh(): Promise<void> {
+    if (this.disposed) return Promise.resolve();
+    if (this.refreshInFlight) {
+      this.refreshQueued = true;
+      return this.refreshInFlight;
+    }
+    const loop = (async () => {
+      try {
+        do {
+          this.refreshQueued = false;
+          await this.refreshOnce();
+        } while (this.refreshQueued && !this.disposed);
+      } finally {
+        if (this.refreshInFlight === loop) this.refreshInFlight = null;
+      }
+    })();
+    this.refreshInFlight = loop;
+    return loop;
+  }
+
+  private async refreshOnce(): Promise<void> {
     if (this.disposed) return;
 
     const now = Date.now();
 
     // 1. 存活检测 + 退出状态
-    //    用 ps 批量取真实状态：kill(pid,0) 会把 zombie 和 pid 复用误判为「还在跑」，
+    //    用 /proc 或 ps 批量取真实状态：kill(pid,0) 会把 zombie 和 pid 复用误判为「还在跑」，
     //    必须同时校验 stat 和 etime 才能及时发现后台命令已经停止。
     const jobPids = Array.from(this.jobs.values())
       .filter((job) => job.status === "running")
       .map((job) => job.pid);
-    let procStates = new Map<number, { stat: string; elapsedMs: number }>();
-    if (jobPids.length > 0) {
-      procStates = parseProcStates(
-        await run("ps", ["-o", "pid=,stat=,etime=", "-p", jobPids.join(",")]),
-      );
-    }
+    const procStates = jobPids.length > 0 ? await readProcStates(jobPids) : new Map();
     for (const job of Array.from(this.jobs.values())) {
       if (job.status === "running" && !isSameLiveProcess(job, procStates.get(job.pid), now)) {
         job.status = "exited";
         job.exitedAt = now;
         job.exitCode = await this.detectExitCode(job);
+        this.probedLogAt.delete(job.pid);
         this.rekey(job);
       }
       if (job.status === "exited" && now - (job.exitedAt ?? 0) > EXITED_LINGER_MS) {
@@ -790,11 +1086,17 @@ export class BgJobsBoard {
       await this.scanProcesses();
     }
 
-    // 4. 补全收养任务的日志路径（含刚恢复的旧会话：pid 还在就能探测到）
+    // 4. 补全收养任务的日志路径（探测失败后冷却 60s，避免每个 tick 重复扫 fd）
     const needLog = this.all().filter(
-      (job) => job.source === "adopted" && !job.logPath && job.status === "running",
+      (job) =>
+        job.source === "adopted" &&
+        !job.logPath &&
+        job.status === "running" &&
+        now - (this.probedLogAt.get(job.pid) ?? Number.NEGATIVE_INFINITY) >= LOG_PROBE_COOLDOWN_MS,
     );
     if (needLog.length > 0) {
+      const probeAt = Date.now();
+      for (const job of needLog) this.probedLogAt.set(job.pid, probeAt);
       const logs = await this.probeLogs(needLog.map((job) => job.pid));
       for (const job of needLog) {
         const logPath = logs.get(job.pid);
@@ -839,7 +1141,7 @@ export class BgJobsBoard {
 
   private async scanProcesses(): Promise<void> {
     if (process.platform === "win32") return;
-    const rows = parsePs(await run("ps", ["-Ao", "pid=,ppid=,stat=,etime=,command="]));
+    const rows = await getSharedPsRows(Math.min(SHARED_PS_TTL_MS, this.config.scanMs));
     if (rows.length === 0) return;
 
     this.dedupeAdopted(rows);
@@ -854,13 +1156,18 @@ export class BgJobsBoard {
     });
     if (rough.length === 0) return;
 
-    const ports = parseListeningPorts(await run("lsof", ["-nP", "-iTCP", "-sTCP:LISTEN", "-Fpn"]));
-    const pidList = rough.map((row) => row.pid).join(",");
-    const cwds = parseCwds(await run("lsof", ["-a", "-d", "cwd", "-p", pidList, "-Fpn"]));
-
-    // lsof 返回的是解析过符号链接的真实路径（/tmp → /private/tmp），先归一化再比较
+    const cwds = await readProcessCwds(rough.map((row) => row.pid));
     const realCwds = new Map<number, string>();
     for (const [pid, cwd] of cwds) realCwds.set(pid, await this.realpathCached(cwd));
+
+    // 先按 cwd 过滤，确认本会话确实有匹配进程后再取监听端口，避免无匹配时浪费 ss/lsof
+    const hasCwdMatch = rough.some((row) => {
+      const cwd = realCwds.get(row.pid);
+      return Boolean(cwd && isInside(this.realCwd, cwd));
+    });
+    if (!hasCwdMatch) return;
+
+    const ports = await getSharedListeningPorts(Math.min(SHARED_PORTS_TTL_MS, this.config.scanMs));
 
     const finalCandidates = pickAdoptable(rows, {
       selfPid: process.pid,
@@ -870,7 +1177,10 @@ export class BgJobsBoard {
       ports,
       filterByCwd: true,
     });
-    // 一次性探测所有新候选的 stdout/stderr 日志文件
+    if (finalCandidates.length === 0) return;
+    // 一次性探测所有新候选的 stdout/stderr 日志文件，并记录冷却时间戳
+    const probeAt = Date.now();
+    for (const item of finalCandidates) this.probedLogAt.set(item.pid, probeAt);
     const logs = await this.probeLogs(finalCandidates.map((item) => item.pid));
     for (const candidate of finalCandidates) {
       this.register({
@@ -1072,9 +1382,7 @@ export class BgJobsBoard {
       const pids = (parsed.jobs ?? [])
         .filter((job) => job?.status === "running" && job?.pid)
         .map((job) => job.pid);
-      const states = pids.length > 0
-        ? parseProcStates(await run("ps", ["-o", "pid=,stat=,etime=", "-p", pids.join(",")]))
-        : new Map<number, { stat: string; elapsedMs: number }>();
+      const states = pids.length > 0 ? await readProcStates(pids) : new Map();
       const now = Date.now();
       for (const job of parsed.jobs ?? []) {
         if (!job?.pid) continue;
