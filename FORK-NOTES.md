@@ -25,6 +25,13 @@
 
 `pi` 通道原本整段一次发，12000 字要等一两分钟；现改为 3000 字切块、并发 2，任一块失败整段保留原文。
 
+## v1.5.0 修复与「原文 / 译文」切换（2026-12-10）
+
+- **`pi` 通道直连绕开 `billion-context`**：`translateChunkPiModel()` 对 `openai-completions` 模型改走 `node:http(s)`（`postRaw()`）直连 `chat/completions`（其它 API 兜底透传 `x-bili-passthrough: 1` / `x-bili-plugin-bypass: 1`），彻底解决 `billion-context` 劫持 `fetch` 并注入英文压缩提示词导致的 `压缩理念：...` 泄漏与 `output not Chinese` 失败。
+- **关闭冗余推理与提示词防误答**：`thinkingLevel === "off"` 且模型支持推理（或 GLM 系列）时附带 `thinking: { type: "disabled" }` 与 `chat_template_kwargs: { enable_thinking: false }`（400 自动降级重试，429 退避重试一次）；待译文本用 `<source>...</source>` 包裹并严格禁止模型回答/执行。
+- **修复 `bilibili` 通道与中文判定/校验**：`translateChunkBilibili()` 改用 `postRaw()` 修复 `postJson` 缺失报错；`isMostlyChinese()` 剔除代码块、URL、路径、命令行参数与技术标识符后再计分；新增 `isValidTranslation()` 拦截空输出、非中文、bili 泄漏及极端膨胀/截断。
+- **保留思考原文与 `pi-web` 切换按钮**：`message_end` 在写回译文的同时保存 `thinkingOriginal`（`context` 钩子发给模型前恢复并剥离该字段）；`pi-web` 通过 `~/.pi/agent/.cn-patches/patches.json` 补丁在服务端 `/api/sessions/.../thinking` 按当前运行用户的 `thinkingOriginal` 或 `~/.pi/agent/thinking-zh-cache.jsonl` 返回原文，展开思考块后可点击 **`原文` / `译文`** 切换。
+
 其余保持上游原样。配置在 `~/.pi/agent/thinking-zh.json`，默认 `translator: "pi"` + `magpie/open-bigmodel/glm-4.5-flash`。
 
 ## 更新上游
