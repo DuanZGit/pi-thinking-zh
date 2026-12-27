@@ -1080,7 +1080,11 @@ function updateStatusBar(ctx: ExtensionContext, cfg: ThinkingZhConfig) {
   if (!ctx.hasUI) return;
   try {
     if (ctx.mode === "tui") {
-      ctx.ui.setStatus("thinking-zh", cfg.enabled ? "思考译中: 开" : "思考译中: 关");
+      // pi-web 把 `command:` 前缀的状态键渲染成可点击按钮，点击发送 /thinking-zh toggle
+      ctx.ui.setStatus(
+        "command:/thinking-zh toggle",
+        cfg.enabled ? "思考译中: 开" : "思考译中: 关",
+      );
     }
   } catch {
     /* ignore */
@@ -1190,12 +1194,13 @@ export function thinkingZhExtension(pi: ExtensionAPI) {
 
   pi.registerCommand("thinking-zh", {
     description:
-      "思考链中文翻译（/thinking-zh [status|on|off|bilibili <2b|9b|35b>|translator bing|google|bilibili|pi|model <provider/id> [等级]|thinking <等级>|prompt <文本>|test|models|restore on|off|clear-cache]）",
+      "思考链中文翻译（/thinking-zh [status|on|off|toggle|bilibili <2b|9b|35b>|translator bing|google|bilibili|pi|model <provider/id> [等级]|thinking <等级>|prompt <文本>|test|models|restore on|off|clear-cache]）",
     getArgumentCompletions: (prefix) => {
       const candidates = [
         "status",
         "on",
         "off",
+        "toggle",
         "bilibili 2b",
         "bilibili 9b",
         "bilibili 35b",
@@ -1225,8 +1230,9 @@ export function thinkingZhExtension(pi: ExtensionAPI) {
         return;
       }
 
-      if (trimmed === "on" || trimmed === "off") {
-        const updated = saveConfig({ ...cfg, enabled: trimmed === "on" });
+      if (trimmed === "on" || trimmed === "off" || trimmed === "toggle") {
+        const enabled = trimmed === "toggle" ? !cfg.enabled : trimmed === "on";
+        const updated = saveConfig({ ...cfg, enabled });
         updateStatusBar(ctx, updated);
         ctx.ui.notify(`思考自动翻译已${updated.enabled ? "开启" : "关闭"}`, "info");
         return;

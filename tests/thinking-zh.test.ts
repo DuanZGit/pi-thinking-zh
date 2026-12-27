@@ -264,3 +264,54 @@ test("thinkingZhExtension：直连 openai-completions 翻译并写入 thinkingOr
     rmSync(agentDir, { recursive: true, force: true });
   }
 });
+
+test("thinkingZhExtension：底栏状态键带 command: 前缀，toggle 子命令翻转开关", async () => {
+  const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const agentDir = mkdtempSync(join(tmpdir(), "thinking-zh-status-test-"));
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  try {
+    saveConfig({ ...loadConfig(), enabled: true });
+    let sessionStart: ((event: unknown, ctx: ExtensionContext) => Promise<unknown>) | undefined;
+    let commandHandler: ((args: string, ctx: ExtensionContext) => Promise<unknown>) | undefined;
+    const mockPi = {
+      on(name: string, fn: (event: unknown, ctx: ExtensionContext) => Promise<unknown>) {
+        if (name === "session_start") sessionStart = fn;
+      },
+      registerCommand(
+        name: string,
+        def: { handler: (args: string, ctx: ExtensionContext) => Promise<unknown> },
+      ) {
+        if (name === "thinking-zh") commandHandler = def.handler;
+      },
+    } as unknown as ExtensionAPI;
+
+    thinkingZhExtension(mockPi);
+    assert.ok(sessionStart);
+    assert.ok(commandHandler);
+
+    const statuses: Array<[string, string | undefined]> = [];
+    const ctx = {
+      hasUI: true,
+      mode: "tui",
+      ui: {
+        setStatus: (key: string, text: string | undefined) => statuses.push([key, text]),
+        notify: () => {},
+      },
+    } as unknown as ExtensionContext;
+
+    await sessionStart({}, ctx);
+    assert.deepEqual(statuses.at(-1), ["command:/thinking-zh toggle", "思考译中: 开"]);
+
+    await commandHandler("toggle", ctx);
+    assert.equal(loadConfig().enabled, false);
+    assert.deepEqual(statuses.at(-1), ["command:/thinking-zh toggle", "思考译中: 关"]);
+
+    await commandHandler("toggle", ctx);
+    assert.equal(loadConfig().enabled, true);
+    assert.deepEqual(statuses.at(-1), ["command:/thinking-zh toggle", "思考译中: 开"]);
+  } finally {
+    if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+    rmSync(agentDir, { recursive: true, force: true });
+  }
+});

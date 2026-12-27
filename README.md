@@ -46,7 +46,7 @@
 命令：
 
 - `/thinking-zh` 或 `/thinking-zh status`：查看开关、翻译器、缓存条数
-- `/thinking-zh on|off`：开关自动翻译
+- `/thinking-zh on|off|toggle`：开关自动翻译（`toggle` 用于 pi-web 底栏点击切换）
 - `/thinking-zh bilibili <2b|9b|35b>`：切换 Index-Translate 模型（默认 35b；2b 最快、9b 均衡）
 - `/thinking-zh translator bilibili|pi`：切换翻译后端
 - `/thinking-zh model <provider>/<modelId> [思考等级]`：切到 pi 模型并指定思考等级（例：`/thinking-zh model huawei-252/workbuddy/hy4flash-free high`）
